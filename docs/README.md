@@ -3,7 +3,12 @@
 이 폴더는 공모전 제출 기획안과 구현을 위한 검토 자료를 보관합니다. **현재 제출안은 2026.10.01 개정본**입니다.
 
 - [기획안 개정본](시야체크_AI_기획안_개정본.md) / [Word](시야체크_AI_기획안_개정본.docx) / [PDF](시야체크_AI_기획안_개정본.pdf)
-- [입력 자료와 변환 API](입력자료와_변환_API.md)
+- [현재 입력 자료와 HTTP API](technical/input-conversion-api.md) / [기존 기록](입력자료와_변환_API.md)
+- [인수인계 안내](handoff.md)
+- [시연 순서](technical/demo-walkthrough.md)
+- [검증 기록](technical/verification-log.md)
+- [기존 VLM 연결 실험 보고서](../experiments/vlm-spike/experiment-report.md)
+- [별도 좌석 배치도 판독 연구](https://github.com/liminal-cipher/sightcheck-ai/tree/main/experiments/seatmap-pdf) (포크에 보존)
 - [기술 선택과 실증 계획](기술선택과_실증계획.md)
 - [참고 URL 메모](참고_URL_메모.md)
 
@@ -26,3 +31,9 @@
 공연장·예매 플랫폼과의 협업은 제안 단계입니다. 실제 제휴, 현장 시야 정확도, 매출·문의 감소 효과를 검증한 자료는 아닙니다.
 
 디자인 작업 링크: [Figma](https://www.figma.com/design/Z9Q0pOhlydm2IBQnzg1sJw/26-%EC%96%B4%EB%8F%84-ai-%EA%B3%B5%EB%AA%A8%EC%A0%84?node-id=1-10).
+
+## 문서 작성 규칙
+
+- 현재 실행 방법과 구현 범위는 README, 테스트 결과는 검증 기록으로 확인합니다. 기록 문서는 당시 내용을 보존합니다.
+- 계획, 구현, 테스트와 실제 운영을 구분하며 측정하지 않은 결과는 명시합니다.
+- 문서는 제목, 한 줄 요약, 기준 날짜를 쓰고 현재 기술 문서는 `technical/`에 둡니다.
