@@ -11,6 +11,7 @@
     "demo": "node dist/server/demo.mjs",
     "prepare:ocr": "node scripts/prepare-ocr.mjs",
     "test": "node --test tests/*.test.js experiments/vlm-spike/adapter.test.mjs",
+    "test:ui": "node scripts/ui-check.mjs",
     "test:vlm": "node experiments/vlm-spike/run-spike.mjs"
   },
   "dependencies": {
@@ -18,7 +19,7 @@
     "tesseract.js": "7.0.0"
   },
   "devDependencies": {
-    "vite": "8.3.1",
+    "vite": "8.3.3",
     "@tesseract.js-data/eng": "1.0.0"
   }
 }

@@ -1,7 +1,88 @@
 import * as THREE from 'three';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { getSeats, getObstacles, eyePosition, analyzeSightline, getTarget, targetQuaternion } from './model.js';
 
-const color = { seat: '#65544e', mint: '#c7ef7b', wood: '#55403a', dark: '#171820', rail: '#343b47' };
+// Neutral grays follow the 3D placeholders in the Figma file; red (color/accent)
+// marks only the selected seat, teal (color/seat-compared) the remembered seat
+// while comparing (see seatColor). The obstacle picked in the operator's
+// 02 배치 step gets a white (color/on-overlay) outline, as in Figma frame "02 배치".
+const color = { seat: '#5c5c5e', selected: '#b0122c', compared: '#0e6b75', wood: '#55403a', dark: '#171820', rail: '#343b47', backdrop: '#2a2a2d', outline: '#ffffff' };
+const OUTLINE_PX = 1.5;
+const BOX_TILE = 5;
+
+// The color of seat `id` in a view. While comparing, seat A (`selected`, the
+// remembered seat) is teal and seat B (`comparison`, the booking page's
+// current seat) red, as on the booking page's seat map. Without a comparison
+// the selected seat is red.
+export function seatColor(id, {selected, comparison}) {
+  if (comparison != null) return id === comparison ? color.selected : id === selected ? color.compared : color.seat;
+  return id === selected ? color.selected : color.seat;
+}
+
+// A convex polygon, counter-clockwise in its own (a, b) plane, extruded along
+// c from 0 to `depth` and moved by `matrix`: flat-shaded triangles with a
+// gray `shade` as vertex color. Side walls listed in `open` (edge i runs from
+// point i to point i + 1) are left out: they face the floor and are never seen.
+function prism(points, depth, matrix, shade, open = []) {
+  const position = [];
+  const add = (...vertices) => { for (const [a, b, c] of vertices) position.push(a, b, c); };
+  for (let i = 1; i < points.length - 1; i++) {
+    add([...points[0], depth], [...points[i], depth], [...points[i + 1], depth]);
+    add([...points[0], 0], [...points[i + 1], 0], [...points[i], 0]);
+  }
+  points.forEach((p, i) => {
+    if (open.includes(i)) return;
+    const q = points[(i + 1) % points.length];
+    add([...p, 0], [...q, 0], [...q, depth], [...p, 0], [...q, depth], [...p, depth]);
+  });
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(position, 3));
+  geometry.applyMatrix4(matrix);
+  geometry.computeVertexNormals();
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(new Array(position.length).fill(shade), 3));
+  return geometry;
+}
+
+// One theatre seat in metres, facing -z (yaw 0) with its origin on the floor
+// right under the eye point (model.js eyePosition): a reclined back with a
+// chamfered top (top edge about 0.95 m), a cushion with a sloped front edge
+// (0.45 m), and two side standards that end in slim armrests (0.64 m), 0.55 m
+// wide overall. Display only: the sight-line math ignores seats. 56 triangles.
+export function seatGeometry() {
+  // Profiles drawn as (forward, up) are extruded sideways along +x.
+  const sideways = (x, width) => new THREE.Matrix4().makeBasis(new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 1, 0), new THREE.Vector3(1, 0, 0)).setPosition(x - width / 2, 0, 0);
+  const back = new THREE.Matrix4().makeTranslation(0, 0.4, 0.17).multiply(new THREE.Matrix4().makeRotationX(THREE.MathUtils.degToRad(13)));
+  const parts = [
+    // Back, seen from the front: 0.48 wide, 0.56 tall, chamfered top corners.
+    prism([[-0.24, 0], [0.24, 0], [0.24, 0.49], [0.18, 0.56], [-0.18, 0.56], [-0.24, 0.49]], 0.07, back, 1, [0]),
+    // Cushion side profile: slightly raised, sloped front edge.
+    prism([[-0.18, 0.35], [0.2, 0.35], [0.26, 0.4], [0.25, 0.45], [0.19, 0.47], [-0.18, 0.455]], 0.45, sideways(0, 0.45), 1, [0]),
+  ];
+  // Side standards: narrow on the floor, an armrest on top; darker than the seat.
+  // At 0.55 m seat spacing neighboring standards touch and read as one.
+  for (const x of [-0.26, 0.26]) parts.push(prism([[-0.18, 0], [0.06, 0], [0.22, 0.64], [-0.22, 0.64]], 0.03, sideways(x, 0.03), 0.6, [0]));
+  const geometry = mergeGeometries(parts);
+  for (const part of parts) part.dispose();
+  geometry.computeBoundingBox(); geometry.computeBoundingSphere();
+  return geometry;
+}
+
+// Frees everything a subtree holds on the GPU. InstancedMesh keeps its own
+// instance buffers, which only its dispose() releases.
+export function disposeTree(root) {
+  const geometries = new Set(), materials = new Set(), textures = new Set(), instanced = new Set();
+  root.traverse(object => {
+    if (object.isInstancedMesh) instanced.add(object);
+    if (object.geometry) geometries.add(object.geometry);
+    for (const mat of Array.isArray(object.material) ? object.material : object.material ? [object.material] : []) {
+      materials.add(mat); if (mat.map) textures.add(mat.map);
+    }
+  });
+  instanced.forEach(x => x.dispose()); geometries.forEach(x => x.dispose()); materials.forEach(x => x.dispose()); textures.forEach(x => x.dispose());
+}
 
 export class VenueViewer {
   constructor(container, onStatus) {
@@ -10,8 +91,8 @@ export class VenueViewer {
     this.view = { selected: 12, comparison: null, layout: 'theatre', mode: 'seat', eyeHeight: 1.2, overlay: false };
     this.yaw = 0; this.pitch = 0; this.renderCount = 0;
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#151922');
-    this.scene.fog = new THREE.Fog('#151922', 22, 44);
+    this.scene.background = new THREE.Color(color.backdrop);
+    this.scene.fog = new THREE.Fog(color.backdrop, 22, 44);
     this.camera = new THREE.PerspectiveCamera(60, 1, 0.05, 60);
     this.cameraB = this.camera.clone();
     try {
@@ -25,7 +106,7 @@ export class VenueViewer {
       this.canvas.setAttribute('role', 'img');
       this.canvas.setAttribute('aria-label', '선택 좌석의 3D 시야. 드래그하거나 방향키로 둘러보세요.');
       container.append(this.canvas);
-      this.canvas.addEventListener('webglcontextlost', event => {event.preventDefault(); onStatus('그래픽 연결이 끊겼습니다. 페이지를 새로고침하세요.');});
+      this.canvas.addEventListener('webglcontextlost', event => {event.preventDefault(); if (!this.destroyed) onStatus('그래픽 연결이 끊겼습니다. 페이지를 새로고침하세요.');});
       this.canvas.addEventListener('webglcontextrestored', () => this.schedule());
       this.bindInteraction();
       this.resizeObserver = new ResizeObserver(() => this.schedule());
@@ -71,6 +152,27 @@ export class VenueViewer {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), material);
     mesh.position.set(...position); parent.add(mesh); return mesh;
   }
+  // Many boxes with one material, drawn as InstancedMeshes of one unit box,
+  // each instance scaled to `size` and moved to `position`. One mesh per
+  // BOX_TILE × BOX_TILE m floor tile keeps frustum culling useful: a seat
+  // camera skips the tiles behind it. Returns the group holding the tiles.
+  boxes(parent, items, material, name) {
+    const group = new THREE.Group(); group.name = name; parent.add(group);
+    const tiles = new Map();
+    for (const item of items) {
+      const key = `${Math.floor(item[1][0] / BOX_TILE)},${Math.floor(item[1][2] / BOX_TILE)}`;
+      if (!tiles.has(key)) tiles.set(key, []);
+      tiles.get(key).push(item);
+    }
+    const geometry = new THREE.BoxGeometry(1, 1, 1);
+    const matrix = new THREE.Matrix4(), position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
+    for (const tile of tiles.values()) {
+      const mesh = new THREE.InstancedMesh(geometry, material, tile.length);
+      tile.forEach(([size, at], i) => mesh.setMatrixAt(i, matrix.compose(position.set(...at), rotation, scale.set(...size))));
+      mesh.computeBoundingSphere(); group.add(mesh);
+    }
+    return group;
+  }
   cylinder(parent, radius, height, position, material, segments = 20) {
     const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, height, segments), material);
     mesh.position.set(...position); parent.add(mesh); return mesh;
@@ -79,19 +181,10 @@ export class VenueViewer {
   rebuild(model, layout) {
     this.model = model; this.view.layout = layout; this.seats = getSeats(model);
     if (this.unavailable) return;
-    if (this.root) {
-      this.scene.remove(this.root);
-      const geometries = new Set(), materials = new Set(), textures = new Set();
-      this.root.traverse(object => {
-        if (object.geometry) geometries.add(object.geometry);
-        for (const mat of Array.isArray(object.material) ? object.material : object.material ? [object.material] : []) {
-          materials.add(mat); if (mat.map) textures.add(mat.map);
-        }
-      });
-      geometries.forEach(x => x.dispose()); materials.forEach(x => x.dispose()); textures.forEach(x => x.dispose());
-    }
+    if (this.root) { this.scene.remove(this.root); disposeTree(this.root); }
+    this.outline = null; this.obstacleMeshes = new Map();
     const root = this.root = new THREE.Group(); this.scene.add(root);
-    if (model.schemaVersion===3) {this.rebuildVenue(root,model,layout);return;}
+    if (model.schemaVersion===3) {this.rebuildVenue(root,model,layout);this.updateHighlight();return;}
     root.add(new THREE.HemisphereLight('#f5eee3', '#303347', 2.2));
     const frontLight = new THREE.DirectionalLight('#ffdfbe', 3.5); frontLight.position.set(-5, 7, 4); root.add(frontLight);
     const stageLight = new THREE.PointLight('#d1efa3', 65, 14, 2); stageLight.position.set(0, 4.8, 0.6); root.add(stageLight);
@@ -105,11 +198,11 @@ export class VenueViewer {
     const stageHeight = model.stageHeight ?? 0.6;
     const floorHeight = Math.max(8.5, ...this.seats.map(s => s.floor + 3));
     this.camera.far = this.cameraB.far = Math.max(60, endZ * 3);
-    this.scene.fog = new THREE.Fog('#151922', Math.max(22,endZ+5), Math.max(44,endZ*3));
+    this.scene.fog = new THREE.Fog(color.backdrop, Math.max(22,endZ+5), Math.max(44,endZ*3));
     this.box(root, [venueWidth, 0.24, endZ + 6], [0, -0.13, (endZ - 6) / 2], floor);
     if (model.schemaVersion === 2) {
       // Row platforms are a stylized visual envelope, not unmeasured architectural reconstruction.
-      for (const seat of this.seats) this.box(root, [0.85, Math.max(0.08,seat.floor), 1.1], [seat.x,seat.floor/2-0.04,seat.z], floor);
+      this.boxes(root, this.seats.map(seat => [[0.85, Math.max(0.08,seat.floor), 1.1], [seat.x,seat.floor/2-0.04,seat.z]]), floor, 'platforms');
     } else {
     this.box(root, [venueWidth, model.balconyHeight, endZ - railZ + 0.7], [0, model.balconyHeight / 2 - 0.05, (railZ + endZ) / 2], floor);
     for (const row of [1, 3]) {
@@ -149,13 +242,14 @@ export class VenueViewer {
     this.mannequin(stage, [-1.3, stageHeight+0.02, -1], this.material('#d2c0a7'));
     this.mannequin(stage, [1.2, stageHeight+0.02, -1.45], this.material('#9ca5b4'));
     for (const obstacle of getObstacles(model, layout)) {
-      this.box(root, obstacle.size, obstacle.position, this.material(obstacle.id === 'rail' ? color.rail : '#363d45', {metalness: 0.35, roughness: 0.4}));
+      this.obstacleMeshes.set(obstacle.id, this.box(root, obstacle.size, obstacle.position, this.material(obstacle.id === 'rail' ? color.rail : '#363d45', {metalness: 0.35, roughness: 0.4})));
       if (obstacle.id === 'tower') {
         this.box(root, [0.95, 0.15, 0.85], [obstacle.position[0], 3.2, obstacle.position[2]], metal);
       }
     }
     this.createSeats(root);
     this.overlay = new THREE.Group(); root.add(this.overlay);
+    this.updateHighlight();
     this.schedule();
   }
 
@@ -163,34 +257,30 @@ export class VenueViewer {
     const all=[...this.seats.map(s=>[s.x,s.floor,s.z]),...model.targets.map(t=>t.position)],xs=all.map(p=>p[0]),zs=all.map(p=>p[2]);
     const minX=Math.min(...xs)-7,maxX=Math.max(...xs)+7,minZ=Math.min(...zs)-8,maxZ=Math.max(...zs)+7;
     const span=Math.max(maxX-minX,maxZ-minZ,18),maxY=Math.max(...this.seats.map(s=>s.floor+3),...model.targets.map(t=>t.position[1]+t.size[1]/2),8);
-    this.camera.far=this.cameraB.far=span*5;this.scene.fog=new THREE.Fog('#151922',span*1.5,span*4);
-    root.add(new THREE.HemisphereLight('#eef2df','#242b42',2.5));
-    const light=new THREE.DirectionalLight('#fff3df',3.4);light.position.set(-span/3,maxY+8,span/3);root.add(light);
-    this.box(root,[maxX-minX,.2,maxZ-minZ],[(minX+maxX)/2,-.15,(minZ+maxZ)/2],this.material('#252b32'));
+    this.camera.far=this.cameraB.far=span*5;this.scene.fog=new THREE.Fog(color.backdrop,span*1.5,span*4);
+    root.add(new THREE.HemisphereLight('#ffffff','#3a3a3a',2.2));
+    const light=new THREE.DirectionalLight('#ffffff',2.6);light.position.set(-span/3,maxY+8,span/3);root.add(light);
+    this.box(root,[maxX-minX,.2,maxZ-minZ],[(minX+maxX)/2,-.15,(minZ+maxZ)/2],this.material('#3d3c3d'));
     if(model.venueType!=='stadium') {
-      const wall=this.material('#252630');
+      const wall=this.material('#262628');
       this.box(root,[.2,maxY,maxZ-minZ],[minX,maxY/2,(minZ+maxZ)/2],wall);
       this.box(root,[.2,maxY,maxZ-minZ],[maxX,maxY/2,(minZ+maxZ)/2],wall);
       this.box(root,[maxX-minX,maxY,.2],[(minX+maxX)/2,maxY/2,minZ],wall);
     }
     // These platforms are a visual envelope; only registered obstacles decide occlusion.
-    for(const s of this.seats) {
-      if(s.floor>0)this.box(root,[1,Math.max(.08,s.floor),1.25],[s.x,s.floor/2-.04,s.z],this.material('#30353b'));
-    }
+    const platforms=this.seats.filter(s=>s.floor>0).map(s=>[[1,Math.max(.08,s.floor),1.25],[s.x,s.floor/2-.04,s.z]]);
+    if(platforms.length)this.boxes(root,platforms,this.material('#333335'),'platforms');
+    // Targets are plain flat planes (no painted text): the widget names what
+    // blocks the view in HTML, which stays sharp at any size.
     for(const t of model.targets) {
-      const canvas=document.createElement('canvas');canvas.width=1024;canvas.height=512;
-      const ctx=canvas.getContext('2d'),horizontal=Math.abs(t.rotation[0])>45;
-      ctx.fillStyle=horizontal?'#3e7654':model.venueType==='cinema'?'#d7ddd8':'#294d43';ctx.fillRect(0,0,1024,512);
-      ctx.strokeStyle=horizontal?'#dbe9cf':'#a6c6b3';ctx.lineWidth=5;ctx.strokeRect(20,20,984,472);
-      ctx.beginPath();ctx.moveTo(512,20);ctx.lineTo(512,492);ctx.stroke();
-      if(horizontal){ctx.beginPath();ctx.arc(512,256,65,0,Math.PI*2);ctx.stroke();}
-      ctx.fillStyle=horizontal?'#edf7e7':model.venueType==='cinema'?'#37574b':'#c1dfae';ctx.font='36px sans-serif';ctx.textAlign='center';ctx.fillText(t.name,512,105);
-      const texture=new THREE.CanvasTexture(canvas);texture.colorSpace=THREE.SRGBColorSpace;
-      const plane=new THREE.Mesh(new THREE.PlaneGeometry(...t.size),new THREE.MeshBasicMaterial({map:texture,side:THREE.DoubleSide}));
+      const horizontal=Math.abs(t.rotation[0])>45;
+      const fill=horizontal?'#6e6e6e':model.venueType==='cinema'?'#d4d4d4':'#8c8c8c';
+      const plane=new THREE.Mesh(new THREE.PlaneGeometry(...t.size),new THREE.MeshBasicMaterial({color:fill,side:THREE.DoubleSide,toneMapped:false}));
       plane.position.set(...t.position);plane.quaternion.copy(targetQuaternion(t));root.add(plane);
     }
     for(const obstacle of getObstacles(model,layout)) {
-      const mesh=this.box(root,obstacle.size,obstacle.position,this.material('#68685d',{metalness:.25,roughness:.5}));mesh.quaternion.copy(targetQuaternion({rotation:obstacle.rotation || [0,0,0]}));
+      const mesh=this.box(root,obstacle.size,obstacle.position,this.material('#141414',{roughness:.7}));mesh.quaternion.copy(targetQuaternion({rotation:obstacle.rotation || [0,0,0]}));
+      this.obstacleMeshes.set(obstacle.id,mesh);
     }
     this.createSeats(root);this.overlay=new THREE.Group();root.add(this.overlay);this.schedule();
   }
@@ -205,40 +295,58 @@ export class VenueViewer {
     }
   }
 
+  // All seats are one InstancedMesh of seatGeometry(); the instance color is
+  // the seat's color (seatColor) and the white material lets it show as is.
   createSeats(root) {
-    const seatMat = this.material(color.seat);
-    const parts = [
-      {size:[0.58, 0.14, 0.5], offset:[0, 0.47, 0]},
-      {size:[0.6, 0.68, 0.11], offset:[0, 0.78, 0.24]},
-      {size:[0.07, 0.12, 0.48], offset:[-0.35, 0.69, 0]},
-      {size:[0.07, 0.12, 0.48], offset:[0.35, 0.69, 0]},
-    ];
-    this.seatInstances = [];
-    const matrix = new THREE.Matrix4();
-    for (const part of parts) {
-      const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(...part.size), seatMat, this.seats.length);
-      for (const seat of this.seats) {
-        const q=new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0),THREE.MathUtils.degToRad(seat.yaw || 0));
-        const p=new THREE.Vector3(...part.offset).applyQuaternion(q).add(new THREE.Vector3(seat.x,seat.floor,seat.z));
-        matrix.compose(p,q,new THREE.Vector3(1,1,1));
-        mesh.setMatrixAt(seat.id, matrix); mesh.setColorAt(seat.id, new THREE.Color(color.seat));
-      }
-      root.add(mesh); this.seatInstances.push(mesh);
+    const mesh = this.seatMesh = new THREE.InstancedMesh(seatGeometry(), this.material('#ffffff', {vertexColors: true}), this.seats.length);
+    mesh.name = 'seats';
+    const matrix = new THREE.Matrix4(), position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3(1, 1, 1), up = new THREE.Vector3(0, 1, 0);
+    for (const seat of this.seats) {
+      rotation.setFromAxisAngle(up, THREE.MathUtils.degToRad(seat.yaw || 0));
+      mesh.setMatrixAt(seat.id, matrix.compose(position.set(seat.x, seat.floor, seat.z), rotation, scale));
     }
-    const frame = new THREE.InstancedMesh(new THREE.BoxGeometry(0.42, 0.4, 0.3), this.material('#252932'), this.seats.length);
-    for (const seat of this.seats) {matrix.makeTranslation(seat.x, seat.floor + 0.2, seat.z); frame.setMatrixAt(seat.id, matrix);}
-    root.add(frame);
+    root.add(mesh); this.paintSeats();
+  }
+  paintSeats() {
+    const mesh = this.seatMesh;
+    if (!mesh) return;
+    const colors = new Map();
+    for (const seat of this.seats) {
+      const hex = seatColor(seat.id, this.view);
+      if (!colors.has(hex)) colors.set(hex, new THREE.Color(hex));
+      mesh.setColorAt(seat.id, colors.get(hex));
+    }
+    mesh.instanceColor.needsUpdate = true;
   }
 
   setView(view) {
     const changed = view.selected !== this.view.selected || view.mode !== this.view.mode || view.comparison !== this.view.comparison || view.targetId !== this.view.targetId;
+    const highlight = (view.highlightObstacle ?? this.view.highlightObstacle) !== this.view.highlightObstacle;
     this.view = {...this.view, ...view};
     if (changed) {this.yaw = 0; this.pitch = 0;}
-    if (!this.unavailable && this.seatInstances) for (const mesh of this.seatInstances) {
-      for (const seat of this.seats) mesh.setColorAt(seat.id, new THREE.Color(seat.id === view.selected ? color.mint : seat.id === view.comparison ? '#b5a0ef' : color.seat));
-      mesh.instanceColor.needsUpdate = true;
-    }
+    this.paintSeats();
+    if (highlight) this.updateHighlight();
     this.updateOverlay(); this.schedule();
+  }
+
+  // Outlines the obstacle named by view.highlightObstacle (operator only; the
+  // widget never sets it). Drawing only: the sight-line math reads the model.
+  // WebGL draws plain lines 1 px wide at most, so the outline uses the
+  // screen-space LineSegments2 / LineMaterial addon for a 1.5 px stroke.
+  updateHighlight() {
+    if (this.outline) {
+      this.outline.parent?.remove(this.outline);
+      this.outline.geometry.dispose(); this.outline.material.dispose(); this.outline = null;
+    }
+    const mesh = this.view.highlightObstacle ? this.obstacleMeshes?.get(this.view.highlightObstacle) : null;
+    if (!mesh || this.unavailable) return;
+    const edges = new THREE.EdgesGeometry(mesh.geometry);
+    const geometry = new LineSegmentsGeometry().fromEdgesGeometry(edges); edges.dispose();
+    // Drawn over everything so the picked obstacle stays findable behind seats.
+    const material = new LineMaterial({color: color.outline, linewidth: OUTLINE_PX, worldUnits: false, depthTest: false, transparent: true, toneMapped: false});
+    this.outline = new LineSegments2(geometry, material);
+    this.outline.renderOrder = 20; this.outline.name = 'obstacle-outline';
+    mesh.add(this.outline);
   }
 
   resetDirection() {this.yaw = 0; this.pitch = 0; this.schedule();}
@@ -283,6 +391,7 @@ export class VenueViewer {
       this.renderer.setSize(width, height); this.renderWidth = width; this.renderHeight = height;
     }
     const compare = this.view.comparison != null && this.view.mode !== 'overview';
+    this.outline?.material.resolution.set(width, height);
     this.renderer.setScissorTest(compare);
     this.overlay.visible = this.view.overlay;
     if (compare) {
@@ -304,6 +413,20 @@ export class VenueViewer {
     this.canvas.dataset.renderCount = String(this.renderCount);
     this.canvas.dataset.renderMs = this.lastRenderMs.toFixed(1);
     this.onStatus(`3D 준비됨 · 모델 v${this.model.version}`);
+    this.onRender?.();
+  }
+  // Where a world point lands in the container (CSS px) after the last render,
+  // so pages can place HTML labels over the canvas. side 'B' is the right half
+  // in comparison view. Returns null for points behind the camera.
+  project(position, side = 'A') {
+    if (this.unavailable || !this.renderWidth) return null;
+    const compare = this.view.comparison != null && this.view.mode !== 'overview';
+    const half = Math.floor(this.renderWidth / 2);
+    const left = compare && side === 'B' ? half : 0;
+    const width = !compare ? this.renderWidth : side === 'B' ? this.renderWidth - half : half;
+    const point = new THREE.Vector3(...position).project(side === 'B' ? this.cameraB : this.camera);
+    if (point.z < -1 || point.z > 1) return null;
+    return {x: left + (point.x + 1) / 2 * width, y: (1 - point.y) / 2 * this.renderHeight, left, width};
   }
   downloadImage() {
     if (this.unavailable) return;
@@ -321,11 +444,12 @@ export class VenueViewer {
     link.href = out.toDataURL('image/png'); link.download = `sightcheck-${seats.replace(/\W/g, '-')}.png`;
     document.body.append(link); link.click(); link.remove();
   }
+  // Releases the GPU objects and the WebGL context itself (browsers cap live
+  // contexts per page); a later `new VenueViewer` makes a fresh canvas.
   destroy() {
+    if (this.destroyed) return;
     this.destroyed=true;this.resizeObserver?.disconnect();
-    const geometries=new Set(),materials=new Set(),textures=new Set();
-    this.scene.traverse(o=> {if(o.geometry)geometries.add(o.geometry);for(const m of Array.isArray(o.material)?o.material:o.material?[o.material]:[]){materials.add(m);if(m.map)textures.add(m.map);}});
-    geometries.forEach(g=>g.dispose());textures.forEach(t=>t.dispose());materials.forEach(m=>m.dispose());
-    this.renderer?.dispose();this.canvas?.remove();
+    disposeTree(this.scene); this.outline = null;
+    this.renderer?.dispose();this.renderer?.forceContextLoss();this.canvas?.remove();
   }
 }
